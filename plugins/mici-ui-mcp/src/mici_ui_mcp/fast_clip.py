@@ -574,7 +574,7 @@ def read_logs(args, tag: str, seg_start: int, seg_end: int, cam_ranges, window: 
         j += 1
       for name, (_, _, dat, off, size) in last.items():
         msg = getattr(next(iter(log.Event.read_multiple_bytes(dat[off:off + size]))), name)
-        exp, v = (msg.experimentalMode, v) if name == "selfdriveState" else (exp, msg.vEgo)
+        exp, v = (getattr(msg, "experimentalMode", False), v) if name == "selfdriveState" else (exp, msg.vEgo)
       if exp and v < road_min:
         needed.append(f)
     # the view switches to the wide camera below one speed and back above another, decode a superset
@@ -669,7 +669,9 @@ def worker(wid: int, args, plan: dict, part: str, done_fd: int) -> None:
   frames = range(pre, last)
 
   import numpy as np
-  import pyray as rl
+  import openpilot.system.ui.lib.application as app
+  rl = app.rl
+  use_nb = not hasattr(rl, "ffi")
   from openpilot.system.ui.lib.application import gui_app
 
   # the rest of the UI imports in a thread while this one opens the window and loads the fonts
@@ -683,13 +685,12 @@ def worker(wid: int, args, plan: dict, part: str, done_fd: int) -> None:
     return ui_state, AugmentedRoadView
   ui_bg = Background(import_ui)
   map_bg = Background(load_map, args.map) if args.map else None
-  import openpilot.system.ui.lib.application as app
-  if all(hasattr(app, a) for a in ("EXTRA_FONT_CHARS", "multilang", "FONT_FALLBACK_LANGUAGES", "TRANSLATIONS_DIR", "FONT_DIR")):
+  if not use_nb and all(hasattr(app, a) for a in ("EXTRA_FONT_CHARS", "multilang", "FONT_FALLBACK_LANGUAGES", "TRANSLATIONS_DIR", "FONT_DIR")):
     install_fonts(app, gui_app, Background(rasterize_fonts, app))
 
   rl.set_config_flags(rl.ConfigFlags.FLAG_WINDOW_HIDDEN)
   gui_app.init_window("clip", fps=FPS)
-  target = rl.load_render_texture(gui_app.width, gui_app.height)
+  target = None if use_nb else rl.load_render_texture(gui_app.width, gui_app.height)
   timer.lap("window")
   ui_state, view_cls = ui_bg.result()
   timer.lap("import")
@@ -870,16 +871,26 @@ def worker(wid: int, args, plan: dict, part: str, done_fd: int) -> None:
         map_server.send(VisionStreamType.VISION_STREAM_MAP, map_frames[map_idx].tobytes(), frame_id, frame_id + 1, frame_id + 1)
         sent_map[:] = [map_idx, frame]
     ui_state.update()
-    rl.begin_texture_mode(target)
-    rl.clear_background(rl.BLACK)
-    road_view.render(rect)
-    rl.end_texture_mode()
-    if frame >= first:
-      image = rl.load_image_from_texture(target.texture)
-      view = memoryview(rl.ffi.buffer(image.data, nbytes))
-      while view:
-        view = view[os.write(fd, view):]
-      rl.unload_image(image)
+    if use_nb:
+      rl.begin_drawing()
+      rl.clear_background(rl.BLACK)
+      road_view.render(rect)
+      if frame >= first:
+        view = memoryview(rl.cpu.screen().data).cast("B")
+        while view:
+          view = view[os.write(fd, view):]
+      rl.end_drawing()
+    else:
+      rl.begin_texture_mode(target)
+      rl.clear_background(rl.BLACK)
+      road_view.render(rect)
+      rl.end_texture_mode()
+      if frame >= first:
+        image = rl.load_image_from_texture(target.texture)
+        view = memoryview(rl.ffi.buffer(image.data, nbytes))
+        while view:
+          view = view[os.write(fd, view):]
+        rl.unload_image(image)
   enc.stdin.close()
   enc.wait()
   # report before exiting, tearing down a process with a GL context takes a while
@@ -977,7 +988,6 @@ def main() -> None:
     params.remove("NavDestination")
   # shared by the workers, the rest of the UI imports in each worker while its window opens
   import numpy  # noqa: F401
-  import pyray  # noqa: F401
   import openpilot.system.ui.lib.application  # noqa: F401
   timer.lap("import")
 
