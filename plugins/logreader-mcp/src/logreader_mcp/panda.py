@@ -8,15 +8,14 @@ from .route_cache import RouteData
 
 bootstrap()
 
+import hashlib  # noqa: E402
+import os  # noqa: E402
 import shutil  # noqa: E402
 import subprocess  # noqa: E402
 import tempfile  # noqa: E402
 from pathlib import Path  # noqa: E402
 
 import numpy as np  # noqa: E402
-
-from opendbc.car.structs import CarParams  # noqa: E402
-from opendbc.safety.tests.libsafety import libsafety_py as LS  # noqa: E402
 
 _LIB = None
 
@@ -27,24 +26,43 @@ void set_alternative_experience(int mode);
 """ + replay_shim.CDEF
 
 
-# -O2 safety.c plus the replay loop, built in a temp dir. libsafety_py builds -O0 with UBSan and
-# leaves its object file inside the opendbc tree
+def _safety_source_hash(libdir: Path) -> str:
+  h = hashlib.sha1()
+  safety_dir = libdir.parents[1]
+  for p in sorted([libdir / "safety.c", Path(replay_shim.__file__), *safety_dir.rglob("*.h")]):
+    if p.is_file():
+      st = p.stat()
+      h.update(f"{p}:{st.st_size}:{st.st_mtime_ns}\n".encode())
+  return h.hexdigest()[:16]
+
+
+# -O2 safety.c plus the replay loop, cached persistently in ~/.cache/logreader_mcp/safety
+# keyed by source mtime/size so server restarts dlopen in <1ms instead of recompiling.
 def _libsafety():
   global _LIB
   if _LIB is None:
+    import opendbc
     from cffi import FFI
-    libdir = Path(LS.libsafety_dir)
+    libdir = Path(opendbc.__file__).resolve().parent / "safety" / "tests" / "libsafety"
     include_root = libdir.parents[3]
-    build = Path(tempfile.mkdtemp(prefix="logreader_mcp_safety_"))
-    obj, so = build / "safety.o", build / "libreplay.so"
-    subprocess.check_call(["cc", "-fPIC", "-O2", "-std=gnu11", "-nostdlib", "-fno-builtin", "-DALLOW_DEBUG",
-                           "-I", str(include_root), "-c", str(libdir / "safety.c"), "-o", str(obj)])
-    shim = replay_shim.build_object(build, include_root)
-    subprocess.check_call(["cc", "-shared", str(obj), str(shim), "-o", str(so)])
+    cache_dir = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "logreader_mcp" / "safety"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    key = _safety_source_hash(libdir)
+    so = cache_dir / f"libreplay_{key}.so"
+    if not so.exists():
+      build = Path(tempfile.mkdtemp(prefix="logreader_mcp_safety_"))
+      try:
+        obj, tmp_so = build / "safety.o", cache_dir / f".libreplay_{key}_{os.getpid()}.so"
+        subprocess.check_call(["cc", "-fPIC", "-O2", "-std=gnu11", "-nostdlib", "-fno-builtin", "-DALLOW_DEBUG",
+                               "-I", str(include_root), "-c", str(libdir / "safety.c"), "-o", str(obj)])
+        shim = replay_shim.build_object(build, include_root)
+        subprocess.check_call(["cc", "-shared", str(obj), str(shim), "-o", str(tmp_so)])
+        os.replace(tmp_so, so)
+      finally:
+        shutil.rmtree(build, ignore_errors=True)
     ffi = FFI()
     ffi.cdef(LIB_CDEF)
     _LIB = (ffi, ffi.dlopen(str(so)))
-    shutil.rmtree(build, ignore_errors=True)
   return _LIB
 
 
@@ -52,6 +70,7 @@ _SKIP_MODES = {"silent", "noOutput", "elm327", "elm"}
 
 
 def _safety_enum() -> dict[str, int]:
+  from opendbc.car.structs import CarParams
   return {str(k): int(v) for k, v in CarParams.SafetyModel.schema.enumerants.items()}
 
 
@@ -78,19 +97,25 @@ def active_safety_config(rd: RouteData) -> dict[str, Any]:
 # rx and tx frames in time order (rx first on ties) as arrays over one data buffer.
 # drops panda TX echoes (src=bus+0x80), CANPacket bus is 3-bit
 def _merged(rd: RouteData) -> dict[str, Any]:
+  if rd._merged_can is not None:
+    return rd._merged_can
+  from . import fast_capnp
   c, s = rd.can, rd.sendcan
-  rx, tx = np.flatnonzero(c.bus < 8), np.flatnonzero(s.bus < 8)
-  cols = {
-    "t": np.concatenate([c.t_ns[rx], s.t_ns[tx]]),
-    "kind": np.concatenate([np.zeros(len(rx), dtype=np.int64), np.ones(len(tx), dtype=np.int64)]),
-    "addr": np.concatenate([c.addr[rx], s.addr[tx]]),
-    "bus": np.concatenate([c.bus[rx], s.bus[tx]]),
-    "off": np.concatenate([c.off[rx], s.off[tx] + len(c.buf)]),
-    "len": np.concatenate([c.ln[rx], s.ln[tx]]),
-  }
-  order = np.lexsort((cols["kind"], cols["t"]))
-  out = {k: np.ascontiguousarray(v[order], dtype=np.int64) for k, v in cols.items()}
-  out["buf"] = c.buf[:] + s.buf[:]  # the buffers can be memory mapped
+  out = fast_capnp.merge_can_sorted_fast(c, s)
+  if out is None:
+    rx, tx = np.flatnonzero(c.bus < 8), np.flatnonzero(s.bus < 8)
+    cols = {
+      "t": np.concatenate([c.t_ns[rx], s.t_ns[tx]]),
+      "kind": np.concatenate([np.zeros(len(rx), dtype=np.int64), np.ones(len(tx), dtype=np.int64)]),
+      "addr": np.concatenate([c.addr[rx], s.addr[tx]]),
+      "bus": np.concatenate([c.bus[rx], s.bus[tx]]),
+      "off": np.concatenate([c.off[rx], s.off[tx] + len(c.buf)]),
+      "len": np.concatenate([c.ln[rx], s.ln[tx]]),
+    }
+    order = np.lexsort((cols["kind"], cols["t"]))
+    out = {k: np.ascontiguousarray(v[order], dtype=np.int64) for k, v in cols.items()}
+    out["buf"] = c.buf[:] + s.buf[:]  # the buffers can be memory mapped
+  rd._merged_can = out
   return out
 
 

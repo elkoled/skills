@@ -124,10 +124,31 @@ def route_dbcs(rd: RouteData) -> dict[str, Any]:
 
 
 def can_summary(rd: RouteData, stream: str = "can", bus: int | None = None) -> dict[str, Any]:
+  cache_key = (stream, bus)
+  cached = rd._can_summary_cache.get(cache_key)
+  if cached is not None:
+    return cached
   idx = rd.can if stream == "can" else rd.sendcan
   if len(idx) == 0:
     return {"stream": stream, "n_frames": 0, "addresses": []}
   n_frames = len(idx)
+  from . import fast_capnp
+  fast = fast_capnp.can_summary_fast(idx.addr, idx.bus, idx.ln, bus)
+  if fast is not None:
+    keys, cnt, dlc = fast
+    if len(keys) == 0:
+      return {"stream": stream, "n_frames": 0, "addresses": []}
+    if bus is not None:
+      t_sub = idx.t_ns[idx.bus == bus]
+      dur = (t_sub[-1] - t_sub[0]) / 1e9 if len(t_sub) and t_sub[-1] > t_sub[0] else 1.0
+    else:
+      dur = (idx.t_ns[-1] - idx.t_ns[0]) / 1e9 if idx.t_ns[-1] > idx.t_ns[0] else 1.0
+    rows = [{"bus": int(k >> 32), "address": int(k & 0xFFFFFFFF), "address_hex": hex(int(k & 0xFFFFFFFF)), "count": int(c),
+             "dlc": int(d), "avg_hz": round(int(c) / dur, 2)} for k, c, d in zip(keys.tolist(), cnt.tolist(), dlc.tolist(), strict=True)]
+    res = {"stream": stream, "n_frames": n_frames, "duration_s": round(dur, 2),
+           "n_addresses": len(rows), "addresses": rows}
+    rd._can_summary_cache[cache_key] = res
+    return res
   if bus is not None:
     idx = idx.select(idx.bus == bus)
   if len(idx) == 0:
@@ -142,14 +163,16 @@ def can_summary(rd: RouteData, stream: str = "can", bus: int | None = None) -> d
   dlc = np.maximum.reduceat(idx.ln[order], starts)
   rows = [{"bus": int(k >> 32), "address": int(k & 0xFFFFFFFF), "address_hex": hex(int(k & 0xFFFFFFFF)), "count": int(c),
            "dlc": int(d), "avg_hz": round(int(c) / dur, 2)} for k, c, d in zip(skey[starts], cnt, dlc, strict=True)]
-  return {"stream": stream, "n_frames": n_frames, "duration_s": round(dur, 2),
-          "n_addresses": len(rows), "addresses": rows}
+  res = {"stream": stream, "n_frames": n_frames, "duration_s": round(dur, 2),
+         "n_addresses": len(rows), "addresses": rows}
+  rd._can_summary_cache[cache_key] = res
+  return res
 
 
 # decoded signal as (t seconds, values, dbc name), or an error dict
 def decode_series(rd: RouteData, address: int, signal: str, bus: int = 0, dbc_name: str | None = None,
                   stream: str = "can") -> tuple[np.ndarray, np.ndarray, str] | dict[str, Any]:
-  from opendbc.can.parser import CANParser
+  from . import fast_capnp
   if dbc_name is None:
     fp, plat = _platform(rd)
     if plat is None:
@@ -159,9 +182,22 @@ def decode_series(rd: RouteData, address: int, signal: str, bus: int = 0, dbc_na
     dbc_name = dd.get(Bus.pt) or next(iter(dd.values()))
   idx = rd.can if stream == "can" else rd.sendcan
   sel = idx.select((idx.addr == address) & (idx.bus == bus))
-  frames = list(zip(sel.t_ns.tolist(), sel.dat, strict=True))
-  if not frames:
+  if len(sel) == 0:
     return {"error": f"no frames for addr {hex(address)} on bus {bus} in '{stream}'"}
+  # Fast C DBC decode for standard non-multiplexed signals (~100x faster than per-frame CANParser)
+  try:
+    from opendbc.can.dbc import DBC
+    dbc = DBC(dbc_name)
+    msg_def = dbc.addr_to_msg.get(address)
+    sig_def = msg_def.sigs.get(signal) if msg_def is not None else None
+    if sig_def is not None:
+      vals = fast_capnp.decode_dbc_fast(sel.buf, sel.off, sel.ln, sig_def)
+      if vals is not None:
+        return sel.t_ns / 1e9, vals, dbc_name
+  except Exception:  # noqa: BLE001
+    pass
+  from opendbc.can.parser import CANParser
+  frames = list(zip(sel.t_ns.tolist(), sel.dat, strict=True))
   try:
     cp = CANParser(dbc_name, [(address, 0)], bus)
   except Exception as e:
@@ -221,16 +257,18 @@ def changing_bits(rd: RouteData, address: int, bus: int = 0, stream: str = "can"
 def events_timeline(rd: RouteData, max_events: int = 500) -> dict[str, Any]:
   out = []
   svc = next((s for s in ("onroadEvents", "onroadEventsDEPRECATED") if s in rd.service_counts), "onroadEvents")
-  for msg in rd.msgs(svc):
-    t = float(rd.route_time(np.array([msg.logMonoTime / 1e9]))[0])
-    names = []
-    for ev in getattr(msg, svc):
-      try:
-        names.append(str(ev.name))
-      except Exception:
-        pass
-    if names:
-      out.append({"t": round(t, 3), "events": names})
+  msgs = rd.msgs(svc)
+  if msgs:
+    ts = rd.route_time(np.fromiter((m.logMonoTime / 1e9 for m in msgs), dtype=np.float64, count=len(msgs)))
+    for msg, t in zip(msgs, ts.tolist(), strict=True):
+      names = []
+      for ev in getattr(msg, svc):
+        try:
+          names.append(str(ev.name))
+        except Exception:
+          pass
+      if names:
+        out.append({"t": round(t, 3), "events": names})
   collapsed = []
   for row in out:
     if collapsed and collapsed[-1]["events"] == row["events"]:

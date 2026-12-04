@@ -50,18 +50,30 @@ def _event_counts(rd: RouteData) -> dict[str, int]:
 
 
 def compare(a: RouteData, b: RouteData, fields: list[str] | None = None) -> dict[str, Any]:
+  from concurrent.futures import ThreadPoolExecutor
+
+  spec_list = fields or DEFAULT_FIELDS
+
+  def _side(rd: RouteData):
+    cp = rd.car_params
+    eng = analysis.engagement_summary(rd)
+    hlth = analysis.health_scan(rd)
+    fstats = [_field_stats(rd, spec) for spec in spec_list]
+    evs = _event_counts(rd)
+    return cp, eng, hlth, fstats, evs
+
+  with ThreadPoolExecutor(2) as ex:
+    (cp_a, ea, ha, fa, ev_a), (cp_b, eb, hb, fb, ev_b) = ex.map(_side, (a, b))
+
   rows = []
-  cp_a, cp_b = a.car_params, b.car_params
   rows.append(_row("car", cp_a.carFingerprint if cp_a else None, cp_b.carFingerprint if cp_b else None))
   rows.append(_row("duration_s", round(a.duration_s(), 2), round(b.duration_s(), 2)))
 
-  ea, eb = analysis.engagement_summary(a), analysis.engagement_summary(b)
   for k in ("engaged_s", "n_engagements", "n_disengagements"):
     rows.append(_row(f"engagement.{k}", ea.get(k), eb.get(k)))
   if ea.get("total_s") and eb.get("total_s"):
     rows.append(_row("engagement.engaged_frac", round(ea["engaged_s"] / ea["total_s"], 3), round(eb["engaged_s"] / eb["total_s"], 3)))
 
-  ha, hb = analysis.health_scan(a), analysis.health_scan(b)
   rows.append(_row("health.n_findings", ha["n_findings"], hb["n_findings"]))
 
   da, db = a.duration_s() or 1.0, b.duration_s() or 1.0
@@ -71,15 +83,13 @@ def compare(a: RouteData, b: RouteData, fields: list[str] | None = None) -> dict
       rows.append(_row(f"rate_hz.{svc}", round(ca / da, 1) if ca else None, round(cb / db, 1) if cb else None))
 
   skipped = []
-  for spec in fields or DEFAULT_FIELDS:
-    sa, sb = _field_stats(a, spec), _field_stats(b, spec)
+  for spec, sa, sb in zip(spec_list, fa, fb, strict=True):
     if sa is None and sb is None:
       skipped.append(spec)
       continue
     for k in (*STATS, "abs_mean"):
       rows.append(_row(f"{spec}.{k}", round(sa[k], 4) if sa else None, round(sb[k], 4) if sb else None))
 
-  ev_a, ev_b = _event_counts(a), _event_counts(b)
   event_rows = [{"event": e, "a": ev_a.get(e, 0), "b": ev_b.get(e, 0), "delta": ev_b.get(e, 0) - ev_a.get(e, 0)}
                 for e in sorted(set(ev_a) | set(ev_b))]
   event_rows.sort(key=lambda r: -abs(r["delta"]))

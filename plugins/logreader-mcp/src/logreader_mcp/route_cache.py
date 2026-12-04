@@ -15,23 +15,36 @@ from pathlib import Path
 
 import numpy as np
 
+from . import fast_capnp
 from .bootstrap import bootstrap
 
 bootstrap()
 
 from openpilot.cereal import log as capnp_log  # noqa: E402
-from openpilot.tools.lib.filereader import FileReader  # noqa: E402
-from openpilot.tools.lib.logreader import LogReader, ReadMode, decompress_stream  # noqa: E402
+
+
+def _decompress_zst(dat: bytes) -> bytes:
+  try:
+    import zstandard
+    return zstandard.ZstdDecompressor().decompressobj().decompress(dat)
+  except Exception:  # noqa: BLE001
+    from openpilot.tools.lib.logreader import decompress_stream
+    return decompress_stream(dat)
 
 
 def _read_segment(identifier: str) -> bytes:
-  with FileReader(identifier) as f:
-    dat = f.read()
+  if os.path.isfile(identifier):
+    with open(identifier, "rb") as f:
+      dat = f.read()
+  else:
+    from openpilot.tools.lib.filereader import FileReader
+    with FileReader(identifier) as f:
+      dat = f.read()
   path = identifier.split("?")[0]
   if path.endswith(".bz2") or dat.startswith(b"BZh9"):
     return bz2.decompress(dat)
   if path.endswith(".zst") or dat.startswith(b"\x28\xB5\x2F\xFD"):
-    return decompress_stream(dat)
+    return _decompress_zst(dat)
   return dat
 
 
@@ -78,19 +91,61 @@ def _atomic_write(path: Path, write) -> None:
   os.replace(tmp, path)
 
 
-# named arrays as back to back .npy records, np.load on an npz spends most of its time in zip crcs
+# named arrays in a single raw binary file with a small JSON header so reads can zero-copy mmap
+_MMAP_MAGIC = b"LRMCPA01"
+
+
 def _save_arrays(path: Path, arrays: dict[str, np.ndarray]) -> None:
+  meta = []
+  bufs = []
+  pos = 0
+  for k, a in arrays.items():
+    arr = np.ascontiguousarray(a)
+    pad = (8 - (pos % 8)) % 8
+    pos += pad
+    mv = memoryview(arr).cast("B")
+    meta.append([k, arr.dtype.str, list(arr.shape), pos, mv.nbytes])
+    bufs.append((pad, mv))
+    pos += mv.nbytes
+  hdr = json.dumps(meta).encode("utf-8")
+  hdr_pad = (8 - ((len(_MMAP_MAGIC) + 4 + len(hdr)) % 8)) % 8
+
   def write(f):
-    np.save(f, np.array(list(arrays)))
-    for a in arrays.values():
-      np.save(f, a)
+    f.write(_MMAP_MAGIC)
+    f.write(struct.pack("<I", len(hdr)))
+    f.write(hdr)
+    if hdr_pad:
+      f.write(b"\x00" * hdr_pad)
+    for pad, mv in bufs:
+      if pad:
+        f.write(b"\x00" * pad)
+      if mv.nbytes:
+        f.write(mv)
+
   _atomic_write(path, write)
 
 
 def _load_arrays(path: Path) -> dict[str, np.ndarray]:
   with open(path, "rb") as f:
-    keys = np.load(f).tolist()
-    return {k: np.load(f) for k in keys}
+    magic = f.read(len(_MMAP_MAGIC))
+    if magic != _MMAP_MAGIC:
+      # Backwards-compatible load of older stacked-.npy cache files
+      f.seek(0)
+      keys = np.load(f).tolist()
+      return {k: np.load(f) for k in keys}
+    (hdr_len,) = struct.unpack("<I", f.read(4))
+    meta = json.loads(f.read(hdr_len).decode("utf-8"))
+    base = len(_MMAP_MAGIC) + 4 + hdr_len
+    base += (8 - (base % 8)) % 8
+    mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+  out: dict[str, np.ndarray] = {}
+  for k, dt_str, shape, off, nbytes in meta:
+    dt = np.dtype(dt_str)
+    if nbytes == 0:
+      out[k] = np.empty(shape, dtype=dt)
+    else:
+      out[k] = np.frombuffer(mm, dtype=dt, count=int(np.prod(shape)), offset=base + off).reshape(shape)
+  return out
 
 
 def _mmap(path: Path):
@@ -100,8 +155,8 @@ def _mmap(path: Path):
     return mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
 
 
-# worker: service, time and location of every message, no message objects cross the process boundary.
-# the first load writes the decompressed log and the index to the cache, later loads read only the index
+# worker: service, time and location of every message. uses C single-pass scanner (releases GIL)
+# with automatic pycapnp fallback. first load writes decompressed log + index to cache.
 def _scan_segment(identifier: str) -> dict:
   log_path, idx_path, _ = _seg_paths(identifier)
   if idx_path.exists() and log_path.exists():
@@ -110,55 +165,78 @@ def _scan_segment(identifier: str) -> dict:
     return out
   dat = _read_segment(identifier)
   _atomic_write(log_path, lambda f: f.write(dat))
-  offs, sizes = _framing(dat)
-  which, t = [], []
-  try:
-    for e in capnp_log.Event.read_multiple_bytes(dat):
-      try:
-        which.append(e.which())
-      except Exception:  # noqa: BLE001
-        which.append("")
-      t.append(e.logMonoTime)
-  except Exception:  # noqa: BLE001
-    pass  # corrupted tail, keep what parsed
-  n = len(which)
-  names = sorted(set(which))
-  code = {w: i for i, w in enumerate(names)}
-  out = {"names": names, "which": np.array([code[w] for w in which], dtype=np.int32), "t": np.array(t, dtype=np.int64),
-         "off": np.array(offs[:n], dtype=np.int64), "size": np.array(sizes[:n], dtype=np.int64)}
-  _save_arrays(idx_path, {**out, "names": np.array(names)})
+  out = fast_capnp.scan_segment_fast(dat, capnp_log)
+  if out is None:
+    offs, sizes = _framing(dat)
+    which, t = [], []
+    try:
+      for e in capnp_log.Event.read_multiple_bytes(dat):
+        try:
+          which.append(e.which())
+        except Exception:  # noqa: BLE001
+          which.append("")
+        t.append(e.logMonoTime)
+    except Exception:  # noqa: BLE001
+      pass  # corrupted tail, keep what parsed
+    n = len(which)
+    names = sorted(set(which))
+    code = {w: i for i, w in enumerate(names)}
+    out = {"names": names, "which": np.array([code[w] for w in which], dtype=np.int32), "t": np.array(t, dtype=np.int64),
+           "off": np.array(offs[:n], dtype=np.int64), "size": np.array(sizes[:n], dtype=np.int64)}
+  _save_arrays(idx_path, {**out, "names": np.array(out["names"])})
   return out
 
 
-# worker: one segment's can and sendcan frames, data packed into one buffer with offsets, cached on disk
+# worker: one segment's can and sendcan frames, extracted straight from mmap via C parser
+# using only can/sendcan message offsets from the segment index (no full-log re-scan).
 def _segment_can(identifier: str) -> dict[str, tuple]:
-  log_path, _, can_path = _seg_paths(identifier)
+  log_path, idx_path, can_path = _seg_paths(identifier)
   if can_path.exists():
     z = _load_arrays(can_path)
-    return {k: (z[f"{k}_t"], z[f"{k}_addr"], z[f"{k}_bus"], z[f"{k}_len"], z[f"{k}_buf"].tobytes()) for k in ("can", "sendcan")}
-  cols: dict[str, tuple[list, list, list, list]] = {"can": ([], [], [], []), "sendcan": ([], [], [], [])}
+    return {k: (z[f"{k}_t"], z[f"{k}_addr"], z[f"{k}_bus"], z[f"{k}_len"], z[f"{k}_buf"]) for k in ("can", "sendcan")}
+  idx = _scan_segment(identifier) if not (idx_path.exists() and log_path.exists()) else _load_arrays(idx_path)
+  names = idx["names"].tolist() if isinstance(idx["names"], np.ndarray) else idx["names"]
   dat = _mmap(log_path) if log_path.exists() else _read_segment(identifier)
-  for e in capnp_log.Event.read_multiple_bytes(dat[:]):
-    try:
-      stream = e.which()
-    except Exception:  # noqa: BLE001
-      continue
-    if stream not in cols:
-      continue
-    t, a, b, d = cols[stream]
-    tm = e.logMonoTime
-    for c in getattr(e, stream):
-      t.append(tm)
-      a.append(c.address)
-      b.append(c.src)
-      d.append(c.dat)
   out = {}
-  for k, (t, a, b, d) in cols.items():
-    lens = np.fromiter((len(x) for x in d), dtype=np.int64, count=len(d))
-    out[k] = (np.array(t, dtype=np.int64), np.array(a, dtype=np.int64), np.array(b, dtype=np.int64), lens, b"".join(d))
+  used_fast = False
+  if fast_capnp.get_lib() is not None and len(dat):
+    used_fast = True
+    for k in ("can", "sendcan"):
+      if k in names:
+        code = names.index(k)
+        m = idx["which"] == code
+        res = fast_capnp.extract_can_fast(dat, idx["off"][m], idx["size"][m], capnp_log)
+        if res is None:
+          used_fast = False
+          break
+        out[k] = res
+      else:
+        empty = np.zeros(0, dtype=np.int64)
+        out[k] = (empty, empty, empty, empty, b"")
+  if not used_fast:
+    cols: dict[str, tuple[list, list, list, list]] = {"can": ([], [], [], []), "sendcan": ([], [], [], [])}
+    for e in capnp_log.Event.read_multiple_bytes(dat[:]):
+      try:
+        stream = e.which()
+      except Exception:  # noqa: BLE001
+        continue
+      if stream not in cols:
+        continue
+      t, a, b, d = cols[stream]
+      tm = e.logMonoTime
+      for c in getattr(e, stream):
+        t.append(tm)
+        a.append(c.address)
+        b.append(c.src)
+        d.append(c.dat)
+    out = {}
+    for k, (t, a, b, d) in cols.items():
+      lens = np.fromiter((len(x) for x in d), dtype=np.int64, count=len(d))
+      out[k] = (np.array(t, dtype=np.int64), np.array(a, dtype=np.int64), np.array(b, dtype=np.int64), lens, b"".join(d))
   arrays = {}
   for k, (t, a, b, ln, buf) in out.items():
-    arrays.update({f"{k}_t": t, f"{k}_addr": a, f"{k}_bus": b, f"{k}_len": ln, f"{k}_buf": np.frombuffer(buf, dtype=np.uint8)})
+    buf_u8 = buf if isinstance(buf, np.ndarray) else np.frombuffer(buf, dtype=np.uint8)
+    arrays.update({f"{k}_t": t, f"{k}_addr": a, f"{k}_bus": b, f"{k}_len": ln, f"{k}_buf": buf_u8})
   _save_arrays(can_path, arrays)
   return out
 
@@ -181,7 +259,7 @@ def _trim_cache() -> None:
 
 
 # a local directory of segments: <dir>/<n>/rlog.zst, <dir>/<route>--<n>/rlog.bz2 or <dir>/<route>--<n>--rlog.bz2
-def _local_dir_ids(directory: str, mode: ReadMode) -> list[str]:
+def _local_dir_ids(directory: str, mode: str) -> list[str]:
   found: dict[str, dict[int, str]] = {"rlog": {}, "qlog": {}}
   for root, dirs, files in os.walk(directory, followlinks=True):
     if len(Path(root).relative_to(directory).parts) >= 2:
@@ -194,24 +272,25 @@ def _local_dir_ids(directory: str, mode: ReadMode) -> list[str]:
       num = re.findall(r"(\d+)", rel[:-len(m.group(0))])
       found[m.group(1)].setdefault(int(num[-1]) if num else 0, os.path.join(root, name))
   rlogs, qlogs = found["rlog"], found["qlog"]
-  if mode == ReadMode.QLOG:
+  if mode == "q":
     files = qlogs
-  elif mode == ReadMode.RLOG:
+  elif mode == "r":
     files = rlogs
   else:
     files = {**qlogs, **rlogs}
   if not files:
-    raise FileNotFoundError(f"no {'qlog' if mode == ReadMode.QLOG else 'rlog'} files under {directory}")
+    raise FileNotFoundError(f"no {'qlog' if mode == 'q' else 'rlog'} files under {directory}")
   return [files[k] for k in sorted(files)]
 
 
-def _resolve_remote(identifier: str, mode: ReadMode) -> list[str]:
-  return LogReader(identifier, default_mode=mode, sort_by_time=True).logreader_identifiers
+def _resolve_remote(identifier: str, mode: str) -> list[str]:
+  from openpilot.tools.lib.logreader import LogReader, ReadMode
+  return LogReader(identifier, default_mode=ReadMode(mode), sort_by_time=True).logreader_identifiers
 
 
 # route name to its segment files, remembered for a day since a remote listing costs about a second.
 # returns the files and whether they came from that memory
-def _resolve(identifier: str, mode: ReadMode) -> tuple[list[str], bool]:
+def _resolve(identifier: str, mode: str) -> tuple[list[str], bool]:
   if os.path.isdir(identifier):
     return _local_dir_ids(identifier, mode), False
   if os.path.exists(identifier) or identifier.startswith(("http://", "https://", "cd:/")):
@@ -274,7 +353,7 @@ def _get_path(msg, parts: list[str]):
 
 
 class RouteData:
-  def __init__(self, identifier: str, mode: ReadMode = ReadMode.RLOG):
+  def __init__(self, identifier: str, mode: str = "r"):
     self.identifier = identifier
     self.mode = mode
     self.ids, self._remembered = _resolve(identifier, mode)
@@ -286,6 +365,8 @@ class RouteData:
     self._fields: dict[tuple[str, str], np.ndarray] = {}
     self._can: CanIndex | None = None
     self._sendcan: CanIndex | None = None
+    self._can_summary_cache: dict[tuple[str, int | None], dict] = {}
+    self._merged_can: dict | None = None
 
   # parallel scan: per service, every message's time and (segment, offset, size), sorted by time.
   # LogReader can list segments out of order (e.g. 1 before 0), the time sort fixes that
@@ -346,14 +427,21 @@ class RouteData:
         pass  # offline, try the remembered urls
     out: list = [None] * len(self.ids)
     if todo:
-      with _pool(len(todo)) as pool:
-        for i, r in zip(todo, pool.map(fn, [self.ids[i] for i in todo]), strict=True):
-          out[i] = r
+      # fast_capnp & zstandard release the GIL, so ThreadPoolExecutor scales across cores with zero fork overhead
+      if fast_capnp.get_lib() is not None:
+        with ThreadPoolExecutor(max(1, min(len(todo), os.cpu_count() or 4))) as ex:
+          for i, r in zip(todo, ex.map(fn, [self.ids[i] for i in todo]), strict=True):
+            out[i] = r
+      else:
+        with _pool(len(todo)) as pool:
+          for i, r in zip(todo, pool.map(fn, [self.ids[i] for i in todo]), strict=True):
+            out[i] = r
       threading.Thread(target=_trim_cache, daemon=True).start()
     rest = [i for i in range(len(self.ids)) if out[i] is None]
-    with ThreadPoolExecutor(max(1, min(len(rest), 16))) as ex:
-      for i, r in zip(rest, ex.map(fn, [self.ids[i] for i in rest]), strict=True):
-        out[i] = r
+    if rest:
+      with ThreadPoolExecutor(max(1, min(len(rest), 16))) as ex:
+        for i, r in zip(rest, ex.map(fn, [self.ids[i] for i in rest]), strict=True):
+          out[i] = r
     return out
 
   def _buffers(self) -> list:
@@ -374,16 +462,16 @@ class RouteData:
       if ix is None:
         return []
       bufs = self._buffers()
-      # one message per slice. Event.from_bytes is a context manager in pycapnp 2, this reader outlives it
-      self._msgs[service] = [next(iter(capnp_log.Event.read_multiple_bytes(bufs[s][o:o + n])))
-                             for s, o, n in zip(ix["seg"].tolist(), ix["off"].tolist(), ix["size"].tolist(), strict=True)]
+      # Join slices once so pycapnp creates one stream reader instead of N per-message readers
+      joined = b"".join(bufs[s][o:o + n] for s, o, n in zip(ix["seg"].tolist(), ix["off"].tolist(), ix["size"].tolist(), strict=True))
+      self._msgs[service] = list(capnp_log.Event.read_multiple_bytes(joined)) if joined else []
     return self._msgs[service]
 
   # numeric and text fields persist next to the segments, keyed by the exact segment files
   def _field_path(self, service: str, path: str) -> Path:
     return self._ids_path(f"_{hashlib.sha1(f'{service}|{path}'.encode()).hexdigest()[:16]}.npy")
 
-  # scalar field by 'a/b/c' path, read straight off the messages
+  # scalar field by 'a/b/c' path, read straight off raw capnp bytes in C when scalar, else pycapnp
   def field(self, service: str, path: str) -> np.ndarray:
     key = (service, path)
     if key not in self._fields:
@@ -391,12 +479,18 @@ class RouteData:
       if cached.exists():
         self._fields[key] = np.load(cached)
         return self._fields[key]
-      self._fields[key] = self._read_field(service, path)
-      if self._fields[key].dtype != object:
-        _atomic_write(cached, lambda f: np.save(f, self._fields[key]))
+      arr = self._read_field(service, path)
+      self._fields[key] = arr
+      if arr.dtype != object:
+        _atomic_write(cached, lambda f: np.save(f, arr))
     return self._fields[key]
 
   def _read_field(self, service: str, path: str) -> np.ndarray:
+    ix = self.index.get(service)
+    if ix is not None and service not in self._msgs:
+      fast = fast_capnp.extract_scalar_field_fast(self._buffers(), ix, service, path, capnp_log)
+      if fast is not None:
+        return fast
     vals = [_get_path(m, [service, *path.split("/")]) for m in self.msgs(service)]
     present = next((v for v in vals if v is not None), None)
     if present is None and vals:
@@ -464,7 +558,7 @@ class RouteData:
 
   @property
   def car_params(self):
-    msgs = self.msgs("carParams")
+    msgs = self.first_msgs("carParams", 1)
     return msgs[0].carParams if msgs else None
 
   @property
@@ -475,18 +569,21 @@ class RouteData:
   def _build_can(self):
     merged = self._ids_path(".can")
     bufs = {stream: self._ids_path(f".{stream}buf") for stream in ("can", "sendcan")}
-    if not (merged.exists() and all(p.exists() for p in bufs.values())):
+    if merged.exists() and all(p.exists() for p in bufs.values()):
+      z = _load_arrays(merged)
+    else:
       parts = self._map(_segment_can, _seg_paths, 2)
-      arrays = {}
+      z = {}
       for stream in ("can", "sendcan"):
         segs = [p[stream] for p in parts]
         t, a, b, ln = (np.concatenate([s[i] for s in segs]) for i in range(4))
         off = (np.cumsum(ln) - ln).astype(np.int64)
-        order = np.argsort(t, kind="stable")
-        arrays.update({f"{stream}_{k}": v[order] for k, v in (("t", t), ("addr", a), ("bus", b), ("off", off), ("len", ln))})
-        _atomic_write(bufs[stream], lambda f, segs=segs: [f.write(s[4]) for s in segs])
-      _save_arrays(merged, arrays)
-    z = _load_arrays(merged)
+        if len(t) > 1 and not bool(np.all(t[:-1] <= t[1:])):
+          order = np.argsort(t, kind="stable")
+          t, a, b, off, ln = t[order], a[order], b[order], off[order], ln[order]
+        z.update({f"{stream}_t": t, f"{stream}_addr": a, f"{stream}_bus": b, f"{stream}_off": off, f"{stream}_len": ln})
+        _atomic_write(bufs[stream], lambda f, segs=segs: [f.write(memoryview(s[4]).cast("B") if isinstance(s[4], np.ndarray) else s[4]) for s in segs if len(s[4])])
+      _save_arrays(merged, z)
     for stream in ("can", "sendcan"):
       setattr(self, f"_{stream}", CanIndex(*(z[f"{stream}_{k}"] for k in ("t", "addr", "bus", "off", "len")), _mmap(bufs[stream])))
 
@@ -533,7 +630,7 @@ def get_route(identifier: str, mode: str = "r") -> RouteData:
   with _ROUTES_LOCK:
     rd = _ROUTES.get(key)
     if rd is None:
-      rd = RouteData(identifier, ReadMode(mode))
+      rd = RouteData(identifier, mode)
       _ROUTES[key] = rd
     return rd
 
